@@ -153,10 +153,13 @@ const getCorsHeaders = () => ({
  */
 const handleError = (error, statusCode = 500) => {
   const isDev = process.env.NODE_ENV === 'development';
+  const resolvedStatusCode = Number.isInteger(error?.statusCode) ? error.statusCode : statusCode;
   
   console.error('ERROR:', {
     timestamp: new Date().toISOString(),
+    statusCode: resolvedStatusCode,
     message: error.message,
+    code: error.code,
     stack: isDev ? error.stack : undefined
   });
 
@@ -168,7 +171,9 @@ const handleError = (error, statusCode = 500) => {
     'URL inválida ou não permitida',
     'Failed to generate unique slug after maximum attempts',
     'Generated slug does not meet requirements',
+    'Failed to check slug availability',
     'Failed to save shortened link',
+    'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
     'Slug não encontrado',
     'Method not allowed',
     'Rate limit exceeded'
@@ -181,7 +186,7 @@ const handleError = (error, statusCode = 500) => {
     : 'Erro ao processar requisição';
 
   return {
-    statusCode,
+    statusCode: resolvedStatusCode,
     headers: getCorsHeaders(),
     body: JSON.stringify({ error: message })
   };

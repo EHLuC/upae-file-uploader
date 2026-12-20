@@ -22,16 +22,18 @@
 const { createClient } = require('@supabase/supabase-js');
 const { validateRequest, getCorsHeaders, handleError, validateSlug } = require('./lib/security');
 
-// Validar variáveis de ambiente
-const requiredEnvVars = ['SUPABASE_URL', 'SUPABASE_KEY'];
-for (const envVar of requiredEnvVars) {
-  if (!process.env[envVar]) {
-    throw new Error(`Missing required environment variable: ${envVar}`);
-  }
+// Validar variáveis de ambiente (aceita SUPABASE_KEY ou SUPABASE_ANON_KEY como fallback)
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseKey = process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY;
+
+if (!supabaseUrl) {
+  throw new Error('Missing required environment variable: SUPABASE_URL');
 }
 
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_KEY;
+if (!supabaseKey) {
+  throw new Error('Missing required environment variable: SUPABASE_KEY');
+}
+
 const supabase = createClient(supabaseUrl, supabaseKey);
 
 exports.handler = async (event) => {

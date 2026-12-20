@@ -20,67 +20,286 @@
  * - Rate limiting para evitar que alguém crie millions de links
  */
 
+const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
-const { validateRequest, getCorsHeaders, handleError, validateUrl, sanitizeString } = require('./lib/security');
+const { validateRequest, getCorsHeaders, handleError, validateUrl } = require('./lib/security');
 
-// Validar variáveis de ambiente
-const requiredEnvVars = ['SUPABASE_URL', 'SUPABASE_KEY'];
-for (const envVar of requiredEnvVars) {
-  if (!process.env[envVar]) {
-    throw new Error(`Missing required environment variable: ${envVar}`);
-  }
+// Validar variáveis de ambiente (aceita SUPABASE_KEY ou SUPABASE_ANON_KEY como fallback)
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseKey = process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY;
+
+if (!supabaseUrl) {
+  throw new Error('Missing required environment variable: SUPABASE_URL');
 }
 
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_KEY;
-const supabase = createClient(supabaseUrl, supabaseKey);
+if (!supabaseKey) {
+  throw new Error('Missing required environment variable: SUPABASE_KEY');
+}
 
-// Listas de palavras para gerar slugs amigáveis
+const SUPABASE_TIMEOUT_MS = 8000;
+const MAX_SLUG_ATTEMPTS = 8;
+const MAX_TRANSIENT_RETRIES = 3;
+const BASE_RETRY_DELAY_MS = 150;
+const MAX_RETRY_DELAY_MS = 1200;
+const SLUG_SUFFIX_LENGTH = 4;
+const SLUG_SUFFIX_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
+const fetchWithTimeout = async (url, options = {}) => {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), SUPABASE_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+};
+
+const supabase = createClient(supabaseUrl, supabaseKey, {
+  global: {
+    fetch: fetchWithTimeout
+  }
+});
+
+// Listas de palavras para gerar slugs amigáveis (combinadas com sufixo curto aleatório)
 const adjetivos = [
-  "rapido", "feliz", "agil", "dourado", "espacial", "secreto", "veloz", 
-  "lendario", "magico", "brilhante", "forte", "astuto", "valente", "curioso", 
-  "sereno", "vibrante", "epico", "lunar", "solar", "etereo"
+  'rapido', 'feliz', 'agil', 'dourado', 'espacial', 'secreto', 'veloz',
+  'lendario', 'magico', 'brilhante', 'forte', 'astuto', 'valente', 'curioso',
+  'sereno', 'vibrante', 'epico', 'lunar', 'solar', 'etereo', 'cosmico',
+  'criativo', 'radiante', 'noturno', 'tropical', 'audaz', 'supremo', 'fresco'
 ];
 
 const comidas = [
-  "coxinha", "pastel", "picanha", "brigadeiro", "mandioca", "laranja", 
-  "cupuacu", "caju", "tapioca", "vatapa", "acaraje", "feijoada", "caipirinha", 
-  "pudim", "churrasco", "pacoca", "guarana", "jabuticaba", "maracuja", "acai", 
-  "farofa", "moqueca", "pirao", "carambola"
+  'coxinha', 'pastel', 'picanha', 'brigadeiro', 'mandioca', 'laranja',
+  'cupuacu', 'caju', 'tapioca', 'vatapa', 'acaraje', 'feijoada', 'caipirinha',
+  'pudim', 'churrasco', 'pacoca', 'guarana', 'jabuticaba', 'maracuja', 'acai',
+  'farofa', 'moqueca', 'pirao', 'carambola', 'pamonha', 'canjica', 'empada',
+  'quindim', 'curau', 'beijinho', 'cuscuz', 'pipoca'
 ];
 
-const MAX_RETRY_ATTEMPTS = 10;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const getBackoffDelay = (attempt) => {
+  const exponential = Math.min(BASE_RETRY_DELAY_MS * Math.pow(2, attempt), MAX_RETRY_DELAY_MS);
+  const jitter = crypto.randomInt(0, 100);
+  return exponential + jitter;
+};
+
+const createHttpError = (message, statusCode, cause) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  if (cause?.code) {
+    error.code = cause.code;
+  }
+  return error;
+};
+
+const isUniqueViolation = (error) => error?.code === '23505';
+
+const isTransientSupabaseError = (error) => {
+  if (!error) return false;
+
+  const status = Number(error.status ?? error.statusCode);
+  if (status >= 500 || status === 408 || status === 429) {
+    return true;
+  }
+
+  const transientCodes = new Set([
+    'PGRST000',
+    'PGRST001',
+    'PGRST002',
+    'PGRST003',
+    '08000',
+    '08003',
+    '08006',
+    '53300',
+    '57P01',
+    '57P03',
+    'ABORT_ERR',
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'ETIMEDOUT',
+    'ENOTFOUND',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT'
+  ]);
+
+  if (error.code && transientCodes.has(String(error.code))) {
+    return true;
+  }
+
+  if (error.name === 'AbortError' || error.name === 'FetchError') {
+    return true;
+  }
+
+  const message = `${error.message || ''} ${error.details || ''}`.toLowerCase();
+  return (
+    message.includes('fetch failed') ||
+    message.includes('timeout') ||
+    message.includes('timed out') ||
+    message.includes('aborted') ||
+    message.includes('network') ||
+    message.includes('socket') ||
+    message.includes('econnreset') ||
+    message.includes('service unavailable') ||
+    message.includes('bad gateway') ||
+    message.includes('gateway timeout')
+  );
+};
+
+const generateRandomSuffix = (length = SLUG_SUFFIX_LENGTH) => {
+  let suffix = '';
+  for (let i = 0; i < length; i++) {
+    suffix += SLUG_SUFFIX_CHARS[crypto.randomInt(0, SLUG_SUFFIX_CHARS.length)];
+  }
+  return suffix;
+};
+
+const buildCandidateSlug = () => {
+  const adjetivoAleatorio = adjetivos[crypto.randomInt(0, adjetivos.length)];
+  const comidaAleatoria = comidas[crypto.randomInt(0, comidas.length)];
+  const suffix = generateRandomSuffix();
+  return `${comidaAleatoria}-${adjetivoAleatorio}-${suffix}`;
+};
 
 /**
- * Gera um slug único validado
- * @param {number} attempts - Tentativas atuais
+ * Gera um slug único validado no banco.
+ * Separa colisão real de erros transitórios/indisponibilidade do Supabase.
  * @returns {Promise<string>} Slug gerado
  */
-const generateUniqueSlug = async (attempts = 0) => {
-  if (attempts > MAX_RETRY_ATTEMPTS) {
-    throw new Error('Failed to generate unique slug after maximum attempts');
+const generateUniqueSlug = async () => {
+  let transientFailures = 0;
+
+  for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
+    const slug = buildCandidateSlug();
+
+    let data;
+    let error;
+    try {
+      const response = await supabase
+        .from('links')
+        .select('slug')
+        .eq('slug', slug)
+        .maybeSingle();
+
+      data = response.data;
+      error = response.error;
+    } catch (unexpectedError) {
+      error = unexpectedError;
+    }
+
+    if (error && error.code !== 'PGRST116') {
+      console.error('Supabase slug check error:', {
+        attempt,
+        code: error.code,
+        status: error.status ?? error.statusCode,
+        message: error.message
+      });
+
+      if (isTransientSupabaseError(error)) {
+        transientFailures++;
+        if (transientFailures <= MAX_TRANSIENT_RETRIES) {
+          await sleep(getBackoffDelay(transientFailures - 1));
+          attempt--; // Não consome tentativa de colisão por falha transitória
+          continue;
+        }
+        throw createHttpError(
+          'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
+          503,
+          error
+        );
+      }
+
+      throw createHttpError('Failed to check slug availability', 500, error);
+    }
+
+    if (!data) {
+      return slug;
+    }
+
+    // Colisão real detectada: aguarda backoff curto antes de sortear outro slug
+    if (attempt < MAX_SLUG_ATTEMPTS - 1) {
+      await sleep(getBackoffDelay(attempt));
+    }
   }
 
-  const adjetivoAleatorio = adjetivos[Math.floor(Math.random() * adjetivos.length)];
-  const comidaAleatoria = comidas[Math.floor(Math.random() * comidas.length)];
-  const slug = `${comidaAleatoria}-${adjetivoAleatorio}`;
+  throw createHttpError('Failed to generate unique slug after maximum attempts', 500);
+};
 
-  // Verificar unicidade no banco de dados
-  const { data, error } = await supabase
-    .from('links')
-    .select('slug', { count: 'exact' })
-    .eq('slug', slug)
-    .single();
+/**
+ * Salva o link encurtado no banco tratando race condition (23505) e falhas transitórias.
+ * @param {string} longUrl - URL longa validada
+ * @returns {Promise<string>} Slug persistido
+ */
+const createAndSaveShortenedLink = async (longUrl) => {
+  let transientFailures = 0;
 
-  // Se erro é PGRST116, significa que nenhum registro foi achado (slug é único)
-  const isUnique = error?.code === 'PGRST116' || !data;
+  for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
+    const slug = await generateUniqueSlug();
 
-  if (isUnique) {
-    return slug;
+    if (!slug || slug.length < 3 || slug.length > 50) {
+      throw createHttpError('Generated slug does not meet requirements', 500);
+    }
+
+    let insertError;
+    try {
+      const response = await supabase
+        .from('links')
+        .insert({
+          slug: slug,
+          original_url: longUrl,
+          created_at: new Date().toISOString()
+        });
+
+      insertError = response.error;
+    } catch (unexpectedError) {
+      insertError = unexpectedError;
+    }
+
+    if (!insertError) {
+      return slug;
+    }
+
+    console.error('Insert error details:', {
+      attempt,
+      code: insertError.code,
+      status: insertError.status ?? insertError.statusCode,
+      message: insertError.message,
+      details: insertError.details,
+      hint: insertError.hint
+    });
+
+    // Colisão real na escrita (race condition com UNIQUE constraint)
+    if (isUniqueViolation(insertError)) {
+      if (attempt < MAX_SLUG_ATTEMPTS - 1) {
+        await sleep(getBackoffDelay(attempt));
+        continue;
+      }
+      throw createHttpError('Failed to generate unique slug after maximum attempts', 500, insertError);
+    }
+
+    // Erro transitório (rede, timeout, cold start, 5xx)
+    if (isTransientSupabaseError(insertError)) {
+      transientFailures++;
+      if (transientFailures <= MAX_TRANSIENT_RETRIES) {
+        await sleep(getBackoffDelay(transientFailures - 1));
+        attempt--; // Não consome tentativa de colisão por falha transitória
+        continue;
+      }
+      throw createHttpError(
+        'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
+        503,
+        insertError
+      );
+    }
+
+    throw createHttpError('Failed to save shortened link', 500, insertError);
   }
 
-  // Recursivamente tenta novamente com retry exponencial
-  return generateUniqueSlug(attempts + 1);
+  throw createHttpError('Failed to generate unique slug after maximum attempts', 500);
 };
 
 exports.handler = async (event) => {
@@ -140,34 +359,8 @@ exports.handler = async (event) => {
       };
     }
 
-    // Gera slug único
-    const slug = await generateUniqueSlug();
-
-    // Valida slug gerado (defensive programming)
-    if (!slug || slug.length < 3 || slug.length > 50) {
-      throw new Error('Generated slug does not meet requirements');
-    }
-
-    // Inserir no banco de dados
-    const { error: insertError } = await supabase
-      .from('links')
-      .insert({
-        slug: slug,
-        original_url: longUrl,
-        created_at: new Date().toISOString()
-      });
-
-    if (insertError) {
-      console.error('Database error:', insertError);
-      // Log detalhado para debug no Netlify Functions
-      console.error('Insert error details:', {
-        code: insertError.code,
-        message: insertError.message,
-        details: insertError.details,
-        hint: insertError.hint
-      });
-      throw new Error('Failed to save shortened link');
-    }
+    // Gera slug único e persiste no banco com tratamento de colisão e falhas transitórias
+    const slug = await createAndSaveShortenedLink(longUrl);
 
     return {
       statusCode: 200,

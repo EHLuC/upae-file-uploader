@@ -49,7 +49,7 @@ Vai precisar criar contas gratuitas no Cloudinary, Supabase e PostHog. Depois co
 - `CLOUDINARY_API_KEY`
 - `CLOUDINARY_API_SECRET`
 - `SUPABASE_URL`
-- `SUPABASE_ANON_KEY`
+- `SUPABASE_KEY` *(chave anon/publishable do Supabase; `SUPABASE_ANON_KEY` também é aceita como fallback)*
 - `POSTHOG_KEY`
 
 Pra rodar:

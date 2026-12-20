@@ -33,9 +33,11 @@ const fetchWithTimeoutAndRetry = async (url, options = {}) => {
   let lastError = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let timeoutId = null;
+
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeout);
+      timeoutId = setTimeout(() => controller.abort(), timeout);
 
       const response = await fetch(url, {
         ...fetchOptions,
@@ -43,20 +45,30 @@ const fetchWithTimeoutAndRetry = async (url, options = {}) => {
       });
 
       clearTimeout(timeoutId);
+      timeoutId = null;
+
+      // Retry curto apenas para respostas 5xx; 4xx e sucesso retornam imediatamente
+      if (response.status >= 500 && response.status < 600 && attempt < maxRetries) {
+        const delay = retryDelay * Math.pow(API_CONFIG.backoffMultiplier, attempt);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+
       return response;
 
     } catch (error) {
-      lastError = error;
-      clearTimeout(timeoutId);
-
-      // Não fazer retry em erros de validação (4xx)
-      if (error.name === 'AbortError') {
-        lastError = new Error('Requisição expirou. Tente novamente.');
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
       }
+
+      lastError = error.name === 'AbortError'
+        ? new Error('Requisição expirou. Tente novamente.')
+        : error;
 
       if (attempt < maxRetries) {
         const delay = retryDelay * Math.pow(API_CONFIG.backoffMultiplier, attempt);
-        await new Promise(resolve => setTimeout(resolve, delay));
+        await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
   }
