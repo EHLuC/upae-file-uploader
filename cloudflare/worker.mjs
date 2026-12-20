@@ -1,0 +1,579 @@
+/**
+ * Cloudflare Worker entrypoint for Upae.
+ * Preserves existing routes (/.netlify/functions/* and /s/:slug) and static asset serving.
+ */
+
+import { createClient } from '@supabase/supabase-js';
+import security from '../netlify/functions/lib/security.js';
+
+const {
+  validateRequest,
+  getCorsHeaders,
+  handleError,
+  validateUrl,
+  validateSlug
+} = security;
+
+const SUPABASE_TIMEOUT_MS = 8000;
+const MAX_SLUG_ATTEMPTS = 8;
+const MAX_TRANSIENT_RETRIES = 3;
+const BASE_RETRY_DELAY_MS = 150;
+const MAX_RETRY_DELAY_MS = 1200;
+const SLUG_SUFFIX_LENGTH = 4;
+const SLUG_SUFFIX_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const SIGNATURE_EXPIRY = 300;
+
+const adjetivos = [
+  'rapido', 'feliz', 'agil', 'dourado', 'espacial', 'secreto', 'veloz',
+  'lendario', 'magico', 'brilhante', 'forte', 'astuto', 'valente', 'curioso',
+  'sereno', 'vibrante', 'epico', 'lunar', 'solar', 'etereo', 'cosmico',
+  'criativo', 'radiante', 'noturno', 'tropical', 'audaz', 'supremo', 'fresco'
+];
+
+const comidas = [
+  'coxinha', 'pastel', 'picanha', 'brigadeiro', 'mandioca', 'laranja',
+  'cupuacu', 'caju', 'tapioca', 'vatapa', 'acaraje', 'feijoada', 'caipirinha',
+  'pudim', 'churrasco', 'pacoca', 'guarana', 'jabuticaba', 'maracuja', 'acai',
+  'farofa', 'moqueca', 'pirao', 'carambola', 'pamonha', 'canjica', 'empada',
+  'quindim', 'curau', 'beijinho', 'cuscuz', 'pipoca'
+];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const randomInt = (max) => {
+  const limit = Math.floor(0x100000000 / max) * max;
+  const buf = new Uint32Array(1);
+  let value;
+  do {
+    crypto.getRandomValues(buf);
+    value = buf[0];
+  } while (value >= limit);
+  return value % max;
+};
+
+const getBackoffDelay = (attempt) => {
+  const exponential = Math.min(BASE_RETRY_DELAY_MS * Math.pow(2, attempt), MAX_RETRY_DELAY_MS);
+  const jitter = randomInt(100);
+  return exponential + jitter;
+};
+
+const createHttpError = (message, statusCode, cause) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  if (cause?.code) {
+    error.code = cause.code;
+  }
+  return error;
+};
+
+const isUniqueViolation = (error) => error?.code === '23505';
+
+const isTransientSupabaseError = (error) => {
+  if (!error) return false;
+
+  const status = Number(error.status ?? error.statusCode);
+  if (status >= 500 || status === 408 || status === 429) {
+    return true;
+  }
+
+  const transientCodes = new Set([
+    'PGRST000', 'PGRST001', 'PGRST002', 'PGRST003',
+    '08000', '08003', '08006', '53300', '57P01', '57P03',
+    'ABORT_ERR', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT',
+    'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'
+  ]);
+
+  if (error.code && transientCodes.has(String(error.code))) {
+    return true;
+  }
+
+  if (error.name === 'AbortError' || error.name === 'FetchError') {
+    return true;
+  }
+
+  const message = `${error.message || ''} ${error.details || ''}`.toLowerCase();
+  return (
+    message.includes('fetch failed') ||
+    message.includes('timeout') ||
+    message.includes('timed out') ||
+    message.includes('aborted') ||
+    message.includes('network') ||
+    message.includes('socket') ||
+    message.includes('econnreset') ||
+    message.includes('service unavailable') ||
+    message.includes('bad gateway') ||
+    message.includes('gateway timeout')
+  );
+};
+
+const fetchWithTimeout = async (url, options = {}) => {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), SUPABASE_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+};
+
+const createSupabaseClient = (env) => {
+  const supabaseUrl = env.SUPABASE_URL;
+  const supabaseKey = env.SUPABASE_KEY || env.SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl) {
+    throw new Error('Missing required environment variable: SUPABASE_URL');
+  }
+
+  if (!supabaseKey) {
+    throw new Error('Missing required environment variable: SUPABASE_KEY');
+  }
+
+  return createClient(supabaseUrl, supabaseKey, {
+    global: {
+      fetch: fetchWithTimeout
+    }
+  });
+};
+
+const buildCandidateSlug = () => {
+  const adjetivo = adjetivos[randomInt(adjetivos.length)];
+  const comida = comidas[randomInt(comidas.length)];
+  let suffix = '';
+  for (let i = 0; i < SLUG_SUFFIX_LENGTH; i++) {
+    suffix += SLUG_SUFFIX_CHARS[randomInt(SLUG_SUFFIX_CHARS.length)];
+  }
+  return `${comida}-${adjetivo}-${suffix}`;
+};
+
+const generateUniqueSlug = async (supabase) => {
+  let transientFailures = 0;
+
+  for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
+    const slug = buildCandidateSlug();
+
+    let data;
+    let error;
+    try {
+      const response = await supabase
+        .from('links')
+        .select('slug')
+        .eq('slug', slug)
+        .maybeSingle();
+
+      data = response.data;
+      error = response.error;
+    } catch (unexpectedError) {
+      error = unexpectedError;
+    }
+
+    if (error && error.code !== 'PGRST116') {
+      console.error('Supabase slug check error:', {
+        attempt,
+        code: error.code,
+        status: error.status ?? error.statusCode,
+        message: error.message
+      });
+
+      if (isTransientSupabaseError(error)) {
+        transientFailures++;
+        if (transientFailures <= MAX_TRANSIENT_RETRIES) {
+          await sleep(getBackoffDelay(transientFailures - 1));
+          attempt--;
+          continue;
+        }
+        throw createHttpError(
+          'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
+          503,
+          error
+        );
+      }
+
+      throw createHttpError('Failed to check slug availability', 500, error);
+    }
+
+    if (!data) {
+      return slug;
+    }
+
+    if (attempt < MAX_SLUG_ATTEMPTS - 1) {
+      await sleep(getBackoffDelay(attempt));
+    }
+  }
+
+  throw createHttpError('Failed to generate unique slug after maximum attempts', 500);
+};
+
+const createAndSaveShortenedLink = async (supabase, longUrl) => {
+  let transientFailures = 0;
+
+  for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
+    const slug = await generateUniqueSlug(supabase);
+
+    if (!slug || slug.length < 3 || slug.length > 50) {
+      throw createHttpError('Generated slug does not meet requirements', 500);
+    }
+
+    let insertError;
+    try {
+      const response = await supabase
+        .from('links')
+        .insert({
+          slug: slug,
+          original_url: longUrl,
+          created_at: new Date().toISOString()
+        });
+
+      insertError = response.error;
+    } catch (unexpectedError) {
+      insertError = unexpectedError;
+    }
+
+    if (!insertError) {
+      return slug;
+    }
+
+    console.error('Insert error details:', {
+      attempt,
+      code: insertError.code,
+      status: insertError.status ?? insertError.statusCode,
+      message: insertError.message,
+      details: insertError.details,
+      hint: insertError.hint
+    });
+
+    if (isUniqueViolation(insertError)) {
+      if (attempt < MAX_SLUG_ATTEMPTS - 1) {
+        await sleep(getBackoffDelay(attempt));
+        continue;
+      }
+      throw createHttpError('Failed to generate unique slug after maximum attempts', 500, insertError);
+    }
+
+    if (isTransientSupabaseError(insertError)) {
+      transientFailures++;
+      if (transientFailures <= MAX_TRANSIENT_RETRIES) {
+        await sleep(getBackoffDelay(transientFailures - 1));
+        attempt--;
+        continue;
+      }
+      throw createHttpError(
+        'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
+        503,
+        insertError
+      );
+    }
+
+    throw createHttpError('Failed to save shortened link', 500, insertError);
+  }
+
+  throw createHttpError('Failed to generate unique slug after maximum attempts', 500);
+};
+
+export const signCloudinaryParams = async (params, apiSecret) => {
+  const sortedQuery = Object.keys(params)
+    .filter((key) => params[key] !== undefined && params[key] !== null && params[key] !== '')
+    .sort()
+    .map((key) => `${key}=${params[key]}`)
+    .join('&');
+
+  const data = new TextEncoder().encode(`${sortedQuery}${apiSecret}`);
+  const hashBuffer = await crypto.subtle.digest('SHA-1', data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+};
+
+const toSecurityEvent = async (request, url, includeBody) => {
+  const headers = {};
+  request.headers.forEach((value, key) => {
+    headers[key.toLowerCase()] = value;
+  });
+
+  const queryStringParameters = {};
+  url.searchParams.forEach((value, key) => {
+    queryStringParameters[key] = value;
+  });
+
+  return {
+    httpMethod: request.method,
+    path: url.pathname,
+    headers,
+    queryStringParameters,
+    body: includeBody && request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS'
+      ? await request.text()
+      : null
+  };
+};
+
+const toWorkerResponse = (netlifyResponse) => {
+  return new Response(netlifyResponse.body ?? '', {
+    status: netlifyResponse.statusCode,
+    headers: netlifyResponse.headers || {}
+  });
+};
+
+const syncRuntimeEnv = (env) => {
+  if (typeof process !== 'undefined' && process.env && env.ALLOWED_ORIGIN) {
+    process.env['ALLOWED_ORIGIN'] = env.ALLOWED_ORIGIN;
+  }
+};
+
+const handleConfig = (env) => {
+  return new Response(
+    JSON.stringify({
+      cloudName: env.CLOUDINARY_CLOUD_NAME || '',
+      posthogKey: env.POSTHOG_KEY || ''
+    }),
+    {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'public, max-age=3600',
+        'Access-Control-Allow-Origin': '*'
+      }
+    }
+  );
+};
+
+const handleGenerateSignature = async (request, url, env) => {
+  try {
+    const event = await toSecurityEvent(request, url, false);
+    const validationError = validateRequest(event, { validateBody: false });
+    if (validationError) {
+      return toWorkerResponse(validationError);
+    }
+
+    if (!['GET', 'OPTIONS'].includes(event.httpMethod)) {
+      return toWorkerResponse({
+        statusCode: 405,
+        headers: getCorsHeaders(),
+        body: JSON.stringify({ error: 'Method not allowed' })
+      });
+    }
+
+    if (event.httpMethod === 'OPTIONS') {
+      return toWorkerResponse({
+        statusCode: 200,
+        headers: getCorsHeaders(),
+        body: ''
+      });
+    }
+
+    const cloudName = env.CLOUDINARY_CLOUD_NAME;
+    const apiKey = env.CLOUDINARY_API_KEY;
+    const apiSecret = env.CLOUDINARY_API_SECRET;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      throw new Error('Missing required Cloudinary environment variables');
+    }
+
+    const timestamp = Math.round(Date.now() / 1000);
+    const signaturePayload = {
+      timestamp,
+      use_filename: 'true',
+      unique_filename: 'false'
+    };
+
+    const signature = await signCloudinaryParams(signaturePayload, apiSecret);
+
+    return toWorkerResponse({
+      statusCode: 200,
+      headers: getCorsHeaders(),
+      body: JSON.stringify({
+        signature,
+        timestamp,
+        api_key: apiKey,
+        expiry: timestamp + SIGNATURE_EXPIRY,
+        cloud_name: cloudName
+      })
+    });
+  } catch (error) {
+    return toWorkerResponse(handleError(error, 500));
+  }
+};
+
+const handleShorten = async (request, url, env) => {
+  try {
+    const event = await toSecurityEvent(request, url, true);
+    const validationError = validateRequest(event, { validateBody: true });
+    if (validationError) {
+      return toWorkerResponse(validationError);
+    }
+
+    if (event.httpMethod !== 'POST' && event.httpMethod !== 'OPTIONS') {
+      return toWorkerResponse({
+        statusCode: 405,
+        headers: getCorsHeaders(),
+        body: JSON.stringify({ error: 'Method not allowed' })
+      });
+    }
+
+    if (event.httpMethod === 'OPTIONS') {
+      return toWorkerResponse({
+        statusCode: 200,
+        headers: getCorsHeaders(),
+        body: ''
+      });
+    }
+
+    let requestBody;
+    try {
+      requestBody = JSON.parse(event.body);
+    } catch {
+      return toWorkerResponse({
+        statusCode: 400,
+        headers: getCorsHeaders(),
+        body: JSON.stringify({ error: 'Invalid JSON body' })
+      });
+    }
+
+    const { longUrl } = requestBody;
+
+    if (!longUrl || typeof longUrl !== 'string') {
+      return toWorkerResponse({
+        statusCode: 400,
+        headers: getCorsHeaders(),
+        body: JSON.stringify({ error: 'URL longa não fornecida ou é inválida' })
+      });
+    }
+
+    if (!validateUrl(longUrl)) {
+      return toWorkerResponse({
+        statusCode: 400,
+        headers: getCorsHeaders(),
+        body: JSON.stringify({ error: 'URL inválida ou não permitida' })
+      });
+    }
+
+    const supabase = createSupabaseClient(env);
+    const slug = await createAndSaveShortenedLink(supabase, longUrl);
+
+    return toWorkerResponse({
+      statusCode: 200,
+      headers: getCorsHeaders(),
+      body: JSON.stringify({ slug })
+    });
+  } catch (error) {
+    return toWorkerResponse(handleError(error, 500));
+  }
+};
+
+const handleRedirect = async (request, url, env) => {
+  try {
+    const event = await toSecurityEvent(request, url, false);
+    const validationError = validateRequest(event, { validateBody: false });
+    if (validationError) {
+      return toWorkerResponse(validationError);
+    }
+
+    if (!['GET', 'OPTIONS'].includes(event.httpMethod)) {
+      return toWorkerResponse({
+        statusCode: 405,
+        headers: getCorsHeaders(),
+        body: JSON.stringify({ error: 'Method not allowed' })
+      });
+    }
+
+    if (event.httpMethod === 'OPTIONS') {
+      return toWorkerResponse({
+        statusCode: 200,
+        headers: getCorsHeaders(),
+        body: ''
+      });
+    }
+
+    let slug = null;
+    const pathParts = event.path.split('/');
+    const slugIndex = pathParts.indexOf('s');
+    if (slugIndex !== -1 && pathParts[slugIndex + 1]) {
+      slug = pathParts[slugIndex + 1].split('?')[0];
+    }
+
+    if (!slug && event.queryStringParameters?.slug) {
+      slug = event.queryStringParameters.slug;
+    }
+
+    if (!slug || !validateSlug(slug)) {
+      return toWorkerResponse({
+        statusCode: 302,
+        headers: {
+          Location: '/',
+          ...getCorsHeaders()
+        },
+        body: ''
+      });
+    }
+
+    const supabase = createSupabaseClient(env);
+    const { data, error } = await supabase
+      .from('links')
+      .select('original_url')
+      .eq('slug', slug)
+      .single();
+
+    if (error || !data) {
+      console.warn(`Link not found for slug: ${slug}`);
+      return toWorkerResponse({
+        statusCode: 404,
+        headers: getCorsHeaders(),
+        body: 'Ops! Este link não existe ou foi removido.'
+      });
+    }
+
+    const urlRegex = /^https?:\/\/.+/i;
+    if (!urlRegex.test(data.original_url)) {
+      throw new Error(`Invalid URL format in database for slug: ${slug}`);
+    }
+
+    return toWorkerResponse({
+      statusCode: 302,
+      headers: {
+        Location: data.original_url,
+        ...getCorsHeaders(),
+        'Cache-Control': 'no-cache'
+      },
+      body: ''
+    });
+  } catch (error) {
+    return toWorkerResponse(handleError(error, 500));
+  }
+};
+
+export default {
+  async fetch(request, env) {
+    syncRuntimeEnv(env);
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (path === '/.netlify/functions/config' || path === '/api/config') {
+      return handleConfig(env);
+    }
+
+    if (path === '/.netlify/functions/generate-signature' || path === '/api/generate-signature') {
+      return handleGenerateSignature(request, url, env);
+    }
+
+    if (path === '/.netlify/functions/shorten' || path === '/api/shorten') {
+      return handleShorten(request, url, env);
+    }
+
+    if (
+      path === '/s' ||
+      path.startsWith('/s/') ||
+      path === '/.netlify/functions/redirect' ||
+      path === '/api/redirect'
+    ) {
+      return handleRedirect(request, url, env);
+    }
+
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }
+};
