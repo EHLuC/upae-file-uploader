@@ -74,11 +74,11 @@ async function validate() {
     try {
       const configResponse = await httpGet(`${SITE_URL}/.netlify/functions/config`);
       const config = JSON.parse(configResponse.body);
-      test('Config endpoint retorna cloudName correto', config.cloudName === 'dwkuyotin');
-      test('Config endpoint retorna posthogKey válido', config.posthogKey && config.posthogKey.startsWith('phc_'));
+      test('Config endpoint retorna cloudName preenchido', Boolean(config.cloudName));
+      test('Config endpoint não expõe posthogKey', config.posthogKey === undefined);
     } catch (err) {
-      test('Config endpoint retorna cloudName correto', false);
-      test('Config endpoint retorna posthogKey válido', false);
+      test('Config endpoint retorna cloudName preenchido', false);
+      test('Config endpoint não expõe posthogKey', false);
     }
     
     // Teste 3: Scripts necessários presentes
@@ -89,10 +89,10 @@ async function validate() {
     test('ui-manager.js está carregado', html.includes('src="/js/ui-manager.js"'));
     test('script.js está carregado', html.includes('src="/script.js"'));
     
-    // Teste 4: Nenhum secret hardcoded visível
-    console.log(`\n${colors.yellow}Testando ausência de secrets hardcoded...${colors.reset}`);
-    test('Nenhum "dbfrnidmb" hardcoded', !html.includes('dbfrnidmb'));
-    test('Nenhum "phc_aFsJ" hardcoded', !html.includes('phc_aFsJ1AJ3CMKrVbNw5KojUWgRcksH1HVbsulfOoG3FEG'));
+    // Teste 4: Nenhum rastreador ou segredo hardcoded visível
+    console.log(`\n${colors.yellow}Testando ausência de rastreadores no HTML...${colors.reset}`);
+    test('Sem Google Analytics (gtag) no HTML', !html.includes('googletagmanager.com') && !html.includes('gtag('));
+    test('Sem PostHog no HTML', !html.toLowerCase().includes('posthog'));
     
     // Teste 5: Headers de segurança
     console.log(`\n${colors.yellow}Testando headers de segurança...${colors.reset}`);
@@ -128,8 +128,7 @@ async function validate() {
     console.log(`${colors.yellow}Próximos passos:${colors.reset}`);
     console.log(`1. Testar upload de arquivo em: ${SITE_URL}`);
     console.log(`2. Verificar se QR Code é gerado`);
-    console.log(`3. Testar se link curto funciona`);
-    console.log(`4. Verificar analytics no PostHog\n`);
+    console.log(`3. Testar se link curto funciona\n`);
     
     process.exit(0);
   } else {

@@ -7,8 +7,7 @@ exports.handler = async () => {
       'Access-Control-Allow-Origin': '*'
     },
     body: JSON.stringify({
-      cloudName: process.env.CLOUDINARY_CLOUD_NAME || '',
-      posthogKey: process.env.POSTHOG_KEY || ''
+      cloudName: process.env.CLOUDINARY_CLOUD_NAME || ''
     })
   };
 };

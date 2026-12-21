@@ -216,11 +216,6 @@ const setupCopyButton = () => {
       copyButton.textContent = 'Copiado!';
       copyButton.style.backgroundColor = '#4ade80';
 
-      // Rastrear no PostHog se disponível
-      if (window.posthog) {
-        posthog.capture('link_copied', { url_copied: linkElement.href });
-      }
-
       setTimeout(() => {
         copyButton.textContent = originalText;
         copyButton.style.backgroundColor = '#82AAFF';

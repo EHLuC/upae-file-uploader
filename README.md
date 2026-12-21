@@ -31,7 +31,6 @@ Isso é um Jamstack puro:
 - **Backend**: Netlify Functions rodando Node.js
 - **Storage**: Cloudinary pra guardar os arquivos
 - **Database**: Supabase (PostgreSQL) pra armazenar os links curtos
-- **Analytics**: PostHog e Google Analytics
 
 ## Rodar localmente
 
@@ -43,14 +42,13 @@ cd upae-file-uploader
 npm install
 ```
 
-Vai precisar criar contas gratuitas no Cloudinary, Supabase e PostHog. Depois configura as variáveis de ambiente no Netlify (ou local via `.env`):
+Vai precisar criar contas gratuitas no Cloudinary e Supabase. Depois configura as variáveis de ambiente no Cloudflare/Netlify (ou local via `.env`):
 
 - `CLOUDINARY_CLOUD_NAME`
 - `CLOUDINARY_API_KEY`
 - `CLOUDINARY_API_SECRET`
 - `SUPABASE_URL`
 - `SUPABASE_KEY` *(chave anon/publishable do Supabase; `SUPABASE_ANON_KEY` também é aceita como fallback)*
-- `POSTHOG_KEY`
 
 Pra rodar:
 

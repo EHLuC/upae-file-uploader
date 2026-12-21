@@ -308,8 +308,7 @@ const syncRuntimeEnv = (env) => {
 const handleConfig = (env) => {
   return new Response(
     JSON.stringify({
-      cloudName: env.CLOUDINARY_CLOUD_NAME || '',
-      posthogKey: env.POSTHOG_KEY || ''
+      cloudName: env.CLOUDINARY_CLOUD_NAME || ''
     }),
     {
       status: 200,

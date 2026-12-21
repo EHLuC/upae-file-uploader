@@ -256,20 +256,65 @@ describe('Error Handling', () => {
   }
 });
 
+// ============ TESTES DE AUSÊNCIA DE RASTREADORES ============
+
+const fs = require('fs');
+const configHandler = require('./netlify/functions/config').handler;
+
+describe('Configuração e Privacidade', () => {
+  const html = fs.readFileSync('./index.html', 'utf8');
+  assert(
+    !/posthog|googletagmanager|google-analytics|gtag\(/i.test(html),
+    'index.html não contém PostHog nem Google Analytics'
+  );
+
+  const clientScript = fs.readFileSync('./script.js', 'utf8');
+  const uiScript = fs.readFileSync('./js/ui-manager.js', 'utf8');
+  const configScript = fs.readFileSync('./config.js', 'utf8');
+  assert(
+    !/posthog|gtag\(/i.test(clientScript + uiScript + configScript),
+    'Scripts do frontend não contêm referências a PostHog ou GA4'
+  );
+});
+
+const runAsyncTests = async () => {
+  describe('Config Endpoint', () => {});
+  const previousCloudName = process.env.CLOUDINARY_CLOUD_NAME;
+  process.env.CLOUDINARY_CLOUD_NAME = 'test-cloud';
+  try {
+    const res = await configHandler();
+    const body = JSON.parse(res.body);
+    assert(res.statusCode === 200, 'Config endpoint retorna 200');
+    assert(body.cloudName === 'test-cloud', 'Config endpoint retorna cloudName');
+    assert(!('posthogKey' in body), 'Config endpoint não retorna posthogKey');
+  } finally {
+    if (previousCloudName === undefined) {
+      delete process.env.CLOUDINARY_CLOUD_NAME;
+    } else {
+      process.env.CLOUDINARY_CLOUD_NAME = previousCloudName;
+    }
+  }
+};
+
 // ============ RESUMO ============
 
-console.log(`\n${colors.blue}${'='.repeat(50)}${colors.reset}`);
-console.log(`${colors.blue}Resultado dos Testes${colors.reset}`);
-console.log(`${colors.blue}${'='.repeat(50)}${colors.reset}\n`);
+runAsyncTests().then(() => {
+  console.log(`\n${colors.blue}${'='.repeat(50)}${colors.reset}`);
+  console.log(`${colors.blue}Resultado dos Testes${colors.reset}`);
+  console.log(`${colors.blue}${'='.repeat(50)}${colors.reset}\n`);
 
-console.log(`Total: ${colors.yellow}${totalTests}${colors.reset}`);
-console.log(`Passou: ${colors.green}${passedTests}${colors.reset}`);
-console.log(`Falhou: ${colors.red}${failedTests}${colors.reset}\n`);
+  console.log(`Total: ${colors.yellow}${totalTests}${colors.reset}`);
+  console.log(`Passou: ${colors.green}${passedTests}${colors.reset}`);
+  console.log(`Falhou: ${colors.red}${failedTests}${colors.reset}\n`);
 
-if (failedTests === 0) {
-  console.log(`${colors.green}✅ Todos os testes passaram!${colors.reset}\n`);
-  process.exit(0);
-} else {
-  console.log(`${colors.red}❌ ${failedTests} teste(s) falharam!${colors.reset}\n`);
+  if (failedTests === 0) {
+    console.log(`${colors.green}✅ Todos os testes passaram!${colors.reset}\n`);
+    process.exit(0);
+  } else {
+    console.log(`${colors.red}❌ ${failedTests} teste(s) falharam!${colors.reset}\n`);
+    process.exit(1);
+  }
+}).catch((err) => {
+  console.error(err);
   process.exit(1);
-}
+});

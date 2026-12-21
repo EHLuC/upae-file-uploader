@@ -19,20 +19,6 @@
  */
 
 /**
- * Captura eventos no PostHog de forma segura, sem quebrar o upload
- * quando o usuário utiliza bloqueador de anúncios ou proteção contra rastreamento.
- */
-const safeCapture = (eventName, properties) => {
-  try {
-    if (typeof window.posthog?.capture === 'function') {
-      window.posthog.capture(eventName, properties);
-    }
-  } catch (captureError) {
-    console.warn('Analytics capture skipped:', captureError?.message || captureError);
-  }
-};
-
-/**
  * Função principal de upload
  * Orquestra todo o fluxo: validação -> assinatura -> upload -> encurtador
  * Complexidade: O(1) operações sequenciais
@@ -40,7 +26,7 @@ const safeCapture = (eventName, properties) => {
 const handleUpload = async (file) => {
   try {
     // Espero o config carregar antes de fazer qualquer coisa
-    // Isso garante que eu tenho o cloudName e posthogKey antes de usar
+    // Isso garante que eu tenho o cloudName antes de usar
     await window.configLoaded;
     
     // --- VALIDAÇÃO ---
@@ -130,15 +116,6 @@ const handleUpload = async (file) => {
 
     const shortUrl = `${window.location.origin}/s/${slug}`;
 
-    // --- REGISTRO DE SUCESSO ---
-    safeCapture('upload_success', {
-      file_name: file.name,
-      file_size: file.size,
-      file_type: file.type,
-      short_url: shortUrl,
-      long_url: longUrl
-    });
-
     // --- EXIBIR RESULTADOS ---
     UIManager.showImagePreview(file);
     UIManager.showQRCode(shortUrl);
@@ -148,12 +125,6 @@ const handleUpload = async (file) => {
   } catch (error) {
     // Uso serializeError pra garantir que nunca mostro [object Object] pro usuário
     const errorMessage = FileValidator.serializeError(error) || 'Erro desconhecido';
-
-    safeCapture('upload_failed', {
-      file_name: file?.name || 'unknown',
-      file_size: file?.size || 0,
-      error_message: errorMessage
-    });
 
     UIManager.showStatus(`Erro: ${errorMessage}`, 'error');
     console.error('Upload failed:', error);
