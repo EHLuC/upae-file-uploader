@@ -16,7 +16,6 @@ const {
 
 const SUPABASE_TIMEOUT_MS = 8000;
 const MAX_SLUG_ATTEMPTS = 8;
-const MAX_TRANSIENT_RETRIES = 3;
 const BASE_RETRY_DELAY_MS = 150;
 const MAX_RETRY_DELAY_MS = 1200;
 const SLUG_SUFFIX_LENGTH = 4;
@@ -150,8 +149,6 @@ const buildCandidateSlug = () => {
 };
 
 const generateUniqueSlug = async (supabase) => {
-  let transientFailures = 0;
-
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
     const slug = buildCandidateSlug();
 
@@ -179,12 +176,6 @@ const generateUniqueSlug = async (supabase) => {
       });
 
       if (isTransientSupabaseError(error)) {
-        transientFailures++;
-        if (transientFailures <= MAX_TRANSIENT_RETRIES) {
-          await sleep(getBackoffDelay(transientFailures - 1));
-          attempt--;
-          continue;
-        }
         throw createHttpError(
           'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
           503,
@@ -208,8 +199,6 @@ const generateUniqueSlug = async (supabase) => {
 };
 
 const createAndSaveShortenedLink = async (supabase, longUrl) => {
-  let transientFailures = 0;
-
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
     const slug = await generateUniqueSlug(supabase);
 
@@ -254,12 +243,6 @@ const createAndSaveShortenedLink = async (supabase, longUrl) => {
     }
 
     if (isTransientSupabaseError(insertError)) {
-      transientFailures++;
-      if (transientFailures <= MAX_TRANSIENT_RETRIES) {
-        await sleep(getBackoffDelay(transientFailures - 1));
-        attempt--;
-        continue;
-      }
       throw createHttpError(
         'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
         503,
@@ -543,6 +526,40 @@ const handleRedirect = async (request, url, env) => {
   }
 };
 
+const keepSupabaseAlive = async (env) => {
+  const supabaseUrl = env.SUPABASE_URL;
+  const supabaseKey = env.SUPABASE_KEY || env.SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !supabaseKey) {
+    console.error('Supabase keep-alive skipped: missing SUPABASE_URL or SUPABASE_KEY');
+    return;
+  }
+
+  const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/links?select=slug&limit=1`;
+
+  try {
+    const response = await fetchWithTimeout(endpoint, {
+      method: 'GET',
+      headers: {
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`,
+        Accept: 'application/json'
+      }
+    });
+
+    if (!response.ok) {
+      console.error('Supabase keep-alive failed:', {
+        status: response.status,
+        statusText: response.statusText
+      });
+    }
+  } catch (error) {
+    console.error('Supabase keep-alive error:', {
+      message: error?.message || 'Unknown error'
+    });
+  }
+};
+
 export default {
   async fetch(request, env) {
     syncRuntimeEnv(env);
@@ -575,5 +592,9 @@ export default {
     }
 
     return new Response('Not Found', { status: 404 });
+  },
+
+  scheduled(event, env, ctx) {
+    ctx.waitUntil(keepSupabaseAlive(env));
   }
 };

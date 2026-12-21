@@ -11,3 +11,6 @@ run_worker_first = [
   "/.netlify/functions/*",
   "/api/*"
 ]
+
+[triggers]
+crons = ["0 12 */3 * *"]

@@ -38,7 +38,6 @@ if (!supabaseKey) {
 
 const SUPABASE_TIMEOUT_MS = 8000;
 const MAX_SLUG_ATTEMPTS = 8;
-const MAX_TRANSIENT_RETRIES = 3;
 const BASE_RETRY_DELAY_MS = 150;
 const MAX_RETRY_DELAY_MS = 1200;
 const SLUG_SUFFIX_LENGTH = 4;
@@ -171,8 +170,6 @@ const buildCandidateSlug = () => {
  * @returns {Promise<string>} Slug gerado
  */
 const generateUniqueSlug = async () => {
-  let transientFailures = 0;
-
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
     const slug = buildCandidateSlug();
 
@@ -200,12 +197,6 @@ const generateUniqueSlug = async () => {
       });
 
       if (isTransientSupabaseError(error)) {
-        transientFailures++;
-        if (transientFailures <= MAX_TRANSIENT_RETRIES) {
-          await sleep(getBackoffDelay(transientFailures - 1));
-          attempt--; // Não consome tentativa de colisão por falha transitória
-          continue;
-        }
         throw createHttpError(
           'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
           503,
@@ -230,13 +221,12 @@ const generateUniqueSlug = async () => {
 };
 
 /**
- * Salva o link encurtado no banco tratando race condition (23505) e falhas transitórias.
+ * Salva o link encurtado no banco tratando race condition (23505) e interrompendo
+ * imediatamente em erros de rede/5xx/permissão.
  * @param {string} longUrl - URL longa validada
  * @returns {Promise<string>} Slug persistido
  */
 const createAndSaveShortenedLink = async (longUrl) => {
-  let transientFailures = 0;
-
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
     const slug = await generateUniqueSlug();
 
@@ -281,14 +271,8 @@ const createAndSaveShortenedLink = async (longUrl) => {
       throw createHttpError('Failed to generate unique slug after maximum attempts', 500, insertError);
     }
 
-    // Erro transitório (rede, timeout, cold start, 5xx)
+    // Erro transitório (rede, timeout, cold start, 5xx): interrompe imediatamente
     if (isTransientSupabaseError(insertError)) {
-      transientFailures++;
-      if (transientFailures <= MAX_TRANSIENT_RETRIES) {
-        await sleep(getBackoffDelay(transientFailures - 1));
-        attempt--; // Não consome tentativa de colisão por falha transitória
-        continue;
-      }
       throw createHttpError(
         'Serviço de banco de dados temporariamente indisponível. Tente novamente.',
         503,
