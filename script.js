@@ -121,11 +121,13 @@ const handleUpload = async (file) => {
     UIManager.showQRCode(shortUrl);
     UIManager.showResult(shortUrl);
     UIManager.showStatus('Upload realizado com sucesso!', 'success');
+    window.trackEvent?.('upload_success');
 
   } catch (error) {
     // Uso serializeError pra garantir que nunca mostro [object Object] pro usuário
     const errorMessage = FileValidator.serializeError(error) || 'Erro desconhecido';
 
+    window.trackEvent?.('upload_failed');
     UIManager.showStatus(`Erro: ${errorMessage}`, 'error');
     console.error('Upload failed:', error);
 

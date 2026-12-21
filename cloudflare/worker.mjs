@@ -15,6 +15,10 @@ const {
 } = security;
 
 const SUPABASE_TIMEOUT_MS = 8000;
+const UMAMI_PROXY_TIMEOUT_MS = 5000;
+const UMAMI_SCRIPT_URL = 'https://cloud.umami.is/script.js';
+const UMAMI_COLLECT_URL = 'https://gateway.umami.is/api/send';
+const UMAMI_MAX_PAYLOAD_BYTES = 16384;
 const MAX_SLUG_ATTEMPTS = 8;
 const BASE_RETRY_DELAY_MS = 150;
 const MAX_RETRY_DELAY_MS = 1200;
@@ -105,9 +109,9 @@ const isTransientSupabaseError = (error) => {
   );
 };
 
-const fetchWithTimeout = async (url, options = {}) => {
+const fetchWithTimeout = async (url, options = {}, timeoutMs = SUPABASE_TIMEOUT_MS) => {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), SUPABASE_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     return await fetch(url, {
@@ -525,6 +529,133 @@ const handleRedirect = async (request, url, env) => {
   }
 };
 
+const handleUmamiScript = async (request) => {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', { status: 405 });
+  }
+
+  try {
+    const upstreamResponse = await fetchWithTimeout(
+      UMAMI_SCRIPT_URL,
+      {
+        method: request.method,
+        headers: {
+          Accept: 'application/javascript, text/javascript, */*'
+        }
+      },
+      UMAMI_PROXY_TIMEOUT_MS
+    );
+
+    if (!upstreamResponse.ok) {
+      return new Response('', {
+        status: 502,
+        headers: {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store'
+        }
+      });
+    }
+
+    const scriptBody = request.method === 'HEAD' ? null : await upstreamResponse.text();
+
+    return new Response(scriptBody, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+        'X-Content-Type-Options': 'nosniff'
+      }
+    });
+  } catch (error) {
+    console.warn('Umami script proxy error:', error?.message || 'Unknown error');
+    return new Response('', {
+      status: 502,
+      headers: {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store'
+      }
+    });
+  }
+};
+
+const handleUmamiSend = async (request) => {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: getCorsHeaders()
+    });
+  }
+
+  if (request.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed' }), {
+      status: 405,
+      headers: getCorsHeaders()
+    });
+  }
+
+  try {
+    const bodyText = await request.text();
+    if (!bodyText || bodyText.length > UMAMI_MAX_PAYLOAD_BYTES) {
+      return new Response(JSON.stringify({ error: 'Invalid analytics payload' }), {
+        status: 400,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store'
+        }
+      });
+    }
+
+    // Encaminha apenas headers estritamente necessários; nunca envia Cookie nem IP do cliente
+    const forwardedHeaders = {
+      'Content-Type': 'application/json'
+    };
+
+    const allowedHeaderNames = [
+      'user-agent',
+      'accept-language',
+      'x-umami-website-id',
+      'x-umami-hostname',
+      'x-umami-cache'
+    ];
+
+    for (const headerName of allowedHeaderNames) {
+      const headerValue = request.headers.get(headerName);
+      if (headerValue) {
+        forwardedHeaders[headerName] = headerValue;
+      }
+    }
+
+    const upstreamResponse = await fetchWithTimeout(
+      UMAMI_COLLECT_URL,
+      {
+        method: 'POST',
+        headers: forwardedHeaders,
+        body: bodyText
+      },
+      UMAMI_PROXY_TIMEOUT_MS
+    );
+
+    const responseText = await upstreamResponse.text();
+
+    return new Response(responseText, {
+      status: upstreamResponse.status,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+      }
+    });
+  } catch (error) {
+    console.warn('Umami collect proxy error:', error?.message || 'Unknown error');
+    return new Response(JSON.stringify({ ok: false }), {
+      status: 202,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+      }
+    });
+  }
+};
+
 const keepSupabaseAlive = async (env) => {
   const supabaseUrl = env.SUPABASE_URL;
   const supabaseKey = env.SUPABASE_KEY || env.SUPABASE_ANON_KEY;
@@ -564,6 +695,14 @@ export default {
     syncRuntimeEnv(env);
     const url = new URL(request.url);
     const path = url.pathname;
+
+    if (path === '/u/script.js') {
+      return handleUmamiScript(request);
+    }
+
+    if (path === '/api/send') {
+      return handleUmamiSend(request);
+    }
 
     if (path === '/.netlify/functions/config' || path === '/api/config') {
       return handleConfig(env);

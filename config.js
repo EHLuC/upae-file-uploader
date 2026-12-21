@@ -17,6 +17,14 @@
  * Busca as variáveis de ambiente públicas do backend sem expor credenciais no código.
  */
 
+window.trackEvent = function(name) {
+  if (typeof name === 'string' && typeof window.umami?.track === 'function') {
+    try {
+      window.umami.track(name);
+    } catch {}
+  }
+};
+
 window.configLoaded = (async function() {
   try {
     // Busco as configs do backend

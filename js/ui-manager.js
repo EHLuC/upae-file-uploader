@@ -215,6 +215,7 @@ const setupCopyButton = () => {
       const originalText = copyButton.textContent;
       copyButton.textContent = 'Copiado!';
       copyButton.style.backgroundColor = '#4ade80';
+      window.trackEvent?.('link_copied');
 
       setTimeout(() => {
         copyButton.textContent = originalText;

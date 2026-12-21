@@ -267,6 +267,22 @@ describe('Configuração e Privacidade', () => {
     !/posthog|googletagmanager|google-analytics|gtag\(/i.test(html),
     'index.html não contém PostHog nem Google Analytics'
   );
+  assert(
+    !/cloud\.umami\.is|gateway\.umami\.is/i.test(html),
+    'index.html não referencia URL externa direta do Umami'
+  );
+  assert(
+    html.includes('src="/u/script.js"') && html.includes('data-do-not-track="true"'),
+    'index.html carrega Umami via proxy de mesma origem com Do Not Track ativo'
+  );
+
+  const headersFile = fs.readFileSync('./_headers', 'utf8');
+  assert(
+    headersFile.includes("script-src 'self'") &&
+      headersFile.includes("connect-src 'self'") &&
+      !/umami\.is|posthog|google-analytics|googletagmanager/i.test(headersFile),
+    'CSP permite self em script-src e connect-src sem domínios de analytics de terceiros'
+  );
 
   const clientScript = fs.readFileSync('./script.js', 'utf8');
   const uiScript = fs.readFileSync('./js/ui-manager.js', 'utf8');
@@ -293,6 +309,102 @@ const runAsyncTests = async () => {
     } else {
       process.env.CLOUDINARY_CLOUD_NAME = previousCloudName;
     }
+  }
+
+  describe('Umami Worker Proxy', () => {});
+  const workerModule = await import('./cloudflare/worker.mjs');
+  const worker = workerModule.default;
+  const originalFetch = global.fetch;
+
+  try {
+    let capturedCalls = [];
+    global.fetch = async (url, options = {}) => {
+      capturedCalls.push({ url, options });
+      if (url === 'https://cloud.umami.is/script.js') {
+        return new Response('/* umami-script */', { status: 200 });
+      }
+      if (url === 'https://gateway.umami.is/api/send') {
+        return new Response(JSON.stringify({ cache: 'tok' }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    // Teste 1: GET /u/script.js
+    const scriptRes = await worker.fetch(
+      new Request('https://upae.com.br/u/script.js', {
+        method: 'GET',
+        headers: { Cookie: 'session=should-not-leak' }
+      }),
+      {}
+    );
+    assert(scriptRes.status === 200, 'GET /u/script.js retorna 200');
+    assert(
+      scriptRes.headers.get('Content-Type') === 'application/javascript; charset=utf-8',
+      'GET /u/script.js retorna Content-Type application/javascript'
+    );
+    assert(
+      scriptRes.headers.get('Cache-Control') === 'public, max-age=3600',
+      'GET /u/script.js define Cache-Control public, max-age=3600'
+    );
+    assert(
+      capturedCalls[0]?.url === 'https://cloud.umami.is/script.js' &&
+        !capturedCalls[0]?.options?.headers?.Cookie &&
+        !capturedCalls[0]?.options?.headers?.cookie,
+      'GET /u/script.js busca cloud.umami.is sem encaminhar Cookie'
+    );
+
+    // Teste 2: POST /api/send
+    capturedCalls = [];
+    const sendRes = await worker.fetch(
+      new Request('https://upae.com.br/api/send', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 Test',
+          'Accept-Language': 'pt-BR',
+          'x-umami-website-id': '1aa19027-cbd9-49a7-8295-5c6445a2736b',
+          'x-umami-hostname': 'upae.com.br',
+          Cookie: 'user_cookie=secret'
+        },
+        body: JSON.stringify({ type: 'event', payload: { website: '1aa19027-cbd9-49a7-8295-5c6445a2736b' } })
+      }),
+      {}
+    );
+    assert(sendRes.status === 200, 'POST /api/send retorna 200');
+    const sendCall = capturedCalls[0];
+    assert(
+      sendCall?.url === 'https://gateway.umami.is/api/send',
+      'POST /api/send encaminha para https://gateway.umami.is/api/send'
+    );
+    assert(
+      sendCall?.options?.headers?.['user-agent'] === 'Mozilla/5.0 Test' &&
+        sendCall?.options?.headers?.['accept-language'] === 'pt-BR' &&
+        sendCall?.options?.headers?.['x-umami-website-id'] === '1aa19027-cbd9-49a7-8295-5c6445a2736b',
+      'POST /api/send preserva headers necessários do Umami'
+    );
+    assert(
+      !sendCall?.options?.headers?.Cookie && !sendCall?.options?.headers?.cookie,
+      'POST /api/send não encaminha Cookie do usuário'
+    );
+
+    // Teste 3: Falha de rede no upstream não derruba o Worker
+    global.fetch = async () => {
+      throw new Error('upstream network failure');
+    };
+    const fallbackRes = await worker.fetch(
+      new Request('https://upae.com.br/api/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'event', payload: {} })
+      }),
+      {}
+    );
+    assert(
+      fallbackRes.status === 202,
+      'POST /api/send captura falha de rede do upstream sem quebrar o Worker'
+    );
+  } finally {
+    global.fetch = originalFetch;
   }
 };
 
