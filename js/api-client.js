@@ -111,10 +111,14 @@ const shortenUrl = async (longUrl) => {
  * @param {string} resourceType - Tipo do recurso: 'image', 'video' ou 'raw'
  * @returns {Promise<object>} A resposta do Cloudinary com os dados do upload
  */
-const uploadToCloudinary = async (file, signature, resourceType = 'auto') => {
+const uploadToCloudinary = async (file, signature, resourceType = 'auto', sanitizedName = null) => {
   // Monto um FormData com tudo que o Cloudinary precisa para validar o upload
   const formData = new FormData();
-  formData.append('file', file);
+  const safeName = sanitizedName ||
+    (typeof FileValidator?.sanitizeFilename === 'function'
+      ? FileValidator.sanitizeFilename(file.name)
+      : file.name);
+  formData.append('file', file, safeName || 'arquivo');
   formData.append('api_key', signature.api_key);
   formData.append('timestamp', signature.timestamp);
   formData.append('signature', signature.signature);

@@ -29,13 +29,56 @@ const VALIDATION_CONFIG = {
   // Nomes de arquivo muito longos podem causar problemas em alguns sistemas
   fileNameMaxLength: 255,
   
-  // O nome deve ter apenas caracteres seguros, sem caracteres especiais perigosos
-  fileNamePattern: /^[\w\s\-\.()]+$/
+  // Padrão esperado após sanitização automática do nome do arquivo
+  fileNamePattern: /^[a-zA-Z0-9._-]+$/
+};
+
+/**
+ * Sanitiza nomes de arquivos removendo caminhos, acentos e caracteres inseguros,
+ * preservando a extensão.
+ */
+const sanitizeFilename = (name) => {
+  if (!name || typeof name !== 'string') return '';
+
+  // Remove caminhos/diretórios e qualquer sequência de path traversal
+  const normalizedSlashes = name.replace(/\\/g, '/');
+  const baseWithExt = normalizedSlashes.split('/').pop() || '';
+  const withoutTraversal = baseWithExt.replace(/\.\.+/g, '.').trim();
+
+  if (!withoutTraversal) return '';
+
+  const lastDotIndex = withoutTraversal.lastIndexOf('.');
+  const hasExtension = lastDotIndex > 0 && lastDotIndex < withoutTraversal.length - 1;
+  const rawBase = hasExtension ? withoutTraversal.slice(0, lastDotIndex) : withoutTraversal;
+  const rawExt = hasExtension ? withoutTraversal.slice(lastDotIndex + 1) : '';
+
+  const cleanBase = rawBase
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '');
+
+  const cleanExt = rawExt
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '')
+    .toLowerCase();
+
+  if (!cleanBase) return '';
+
+  const suffix = cleanExt ? `.${cleanExt}` : '';
+  const maxBaseLength = Math.max(1, VALIDATION_CONFIG.fileNameMaxLength - suffix.length);
+  const truncatedBase = cleanBase.slice(0, maxBaseLength).replace(/[-.]+$/g, '');
+
+  if (!truncatedBase) return '';
+
+  return `${truncatedBase}${suffix}`;
 };
 
 /**
  * Eu valido se um arquivo pode ser feito upload.
- * Retorno um objeto dizendo se está válido ou qual é o erro.
+ * Retorno um objeto dizendo se está válido, o nome sanitizado ou qual é o erro.
  */
 const validateFile = (file) => {
   // Primeira coisa: o arquivo existe mesmo?
@@ -61,24 +104,17 @@ const validateFile = (file) => {
     };
   }
 
-  // Quarto: o nome do arquivo é válido?
-  if (!VALIDATION_CONFIG.fileNamePattern.test(file.name)) {
+  // Quarto: sanitiza e valida o nome do arquivo
+  const sanitizedName = sanitizeFilename(file.name);
+  if (!sanitizedName || !VALIDATION_CONFIG.fileNamePattern.test(sanitizedName)) {
     return {
       isValid: false,
-      error: 'Nome do arquivo contém caracteres não permitidos'
-    };
-  }
-
-  // Quinto: o nome não é muito longo?
-  if (file.name.length > VALIDATION_CONFIG.fileNameMaxLength) {
-    return {
-      isValid: false,
-      error: `Nome muito longo. Máximo é ${VALIDATION_CONFIG.fileNameMaxLength} caracteres`
+      error: 'Nome do arquivo inválido'
     };
   }
 
   // Se chegou aqui, tudo está OK!
-  return { isValid: true };
+  return { isValid: true, sanitizedName };
 };
 
 /**
@@ -134,11 +170,19 @@ const validateJsonResponse = async (response, context) => {
   return await response.json();
 };
 
-// Eu exponho essas funções como um objeto global para todo o resto da app usar
-window.FileValidator = {
+const FileValidatorApi = {
   validate: validateFile,
+  sanitizeFilename,
   isSafeUrl,
   validateJsonResponse,
   serializeError,
   config: VALIDATION_CONFIG
 };
+
+if (typeof window !== 'undefined') {
+  window.FileValidator = FileValidatorApi;
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = FileValidatorApi;
+}

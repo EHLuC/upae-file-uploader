@@ -72,7 +72,12 @@ const handleUpload = async (file) => {
     UIManager.showStatus('Enviando arquivo...', 'loading');
     let cloudinaryResponse;
     try {
-      cloudinaryResponse = await ApiClient.uploadToCloudinary(file, signatureData, resourceType);
+      cloudinaryResponse = await ApiClient.uploadToCloudinary(
+        file,
+        signatureData,
+        resourceType,
+        validation.sanitizedName
+      );
     } catch (error) {
       // Uso a função serializeError pra garantir que sempre tenho string legível
       throw new Error(FileValidator.serializeError(error) || 'Falha no upload');

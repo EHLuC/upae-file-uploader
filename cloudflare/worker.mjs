@@ -20,6 +20,16 @@ const UMAMI_SCRIPT_URL = 'https://cloud.umami.is/script.js';
 const UMAMI_COLLECT_URL = 'https://gateway.umami.is/api/send';
 const UMAMI_MAX_PAYLOAD_BYTES = 16384;
 const MAX_SLUG_ATTEMPTS = 8;
+
+// Rate limiting em memória por isolate (camada gratuita inicial).
+// Pode ser evoluído futuramente para Cloudflare Rate Limiting Rules / WAF.
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_ENTRIES = 5000;
+const RATE_LIMITS = {
+  upload: 15,
+  analytics: 60
+};
+const rateLimitStore = new Map();
 const BASE_RETRY_DELAY_MS = 150;
 const MAX_RETRY_DELAY_MS = 1200;
 const SLUG_SUFFIX_LENGTH = 4;
@@ -656,6 +666,61 @@ const handleUmamiSend = async (request) => {
   }
 };
 
+const getRequestIp = (request) => {
+  return (
+    request.headers.get('cf-connecting-ip') ||
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'unknown'
+  );
+};
+
+const cleanupRateLimitStore = (now) => {
+  if (rateLimitStore.size < RATE_LIMIT_MAX_ENTRIES) return;
+  for (const [key, entry] of rateLimitStore.entries()) {
+    if (entry.resetAt <= now) {
+      rateLimitStore.delete(key);
+    }
+  }
+  if (rateLimitStore.size >= RATE_LIMIT_MAX_ENTRIES) {
+    rateLimitStore.clear();
+  }
+};
+
+const checkWorkerRateLimit = (request, bucketName, maxRequests) => {
+  if (request.method === 'OPTIONS') return null;
+
+  const now = Date.now();
+  cleanupRateLimitStore(now);
+
+  const ip = getRequestIp(request);
+  const key = `${bucketName}:${ip}`;
+  let entry = rateLimitStore.get(key);
+
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    rateLimitStore.set(key, entry);
+    return null;
+  }
+
+  entry.count += 1;
+
+  if (entry.count > maxRequests) {
+    const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return new Response(
+      JSON.stringify({ error: 'Muitas requisições. Tente novamente em instantes.' }),
+      {
+        status: 429,
+        headers: {
+          ...getCorsHeaders(),
+          'Retry-After': String(retryAfter)
+        }
+      }
+    );
+  }
+
+  return null;
+};
+
 const keepSupabaseAlive = async (env) => {
   const supabaseUrl = env.SUPABASE_URL;
   const supabaseKey = env.SUPABASE_KEY || env.SUPABASE_ANON_KEY;
@@ -665,16 +730,18 @@ const keepSupabaseAlive = async (env) => {
     return;
   }
 
-  const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/links?select=slug&limit=1`;
+  const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/rpc/heartbeat`;
 
   try {
     const response = await fetchWithTimeout(endpoint, {
-      method: 'GET',
+      method: 'POST',
       headers: {
         apikey: supabaseKey,
         Authorization: `Bearer ${supabaseKey}`,
+        'Content-Type': 'application/json',
         Accept: 'application/json'
-      }
+      },
+      body: '{}'
     });
 
     if (!response.ok) {
@@ -701,6 +768,8 @@ export default {
     }
 
     if (path === '/api/send') {
+      const limited = checkWorkerRateLimit(request, 'analytics', RATE_LIMITS.analytics);
+      if (limited) return limited;
       return handleUmamiSend(request);
     }
 
@@ -709,10 +778,14 @@ export default {
     }
 
     if (path === '/.netlify/functions/generate-signature' || path === '/api/generate-signature') {
+      const limited = checkWorkerRateLimit(request, 'upload', RATE_LIMITS.upload);
+      if (limited) return limited;
       return handleGenerateSignature(request, url, env);
     }
 
     if (path === '/.netlify/functions/shorten' || path === '/api/shorten') {
+      const limited = checkWorkerRateLimit(request, 'upload', RATE_LIMITS.upload);
+      if (limited) return limited;
       return handleShorten(request, url, env);
     }
 

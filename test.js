@@ -403,6 +403,122 @@ const runAsyncTests = async () => {
       fallbackRes.status === 202,
       'POST /api/send captura falha de rede do upstream sem quebrar o Worker'
     );
+
+    // ============ TESTES DE HEARTBEAT RPC (SCHEDULED) ============
+    describe('Supabase Heartbeat RPC', () => {});
+    capturedCalls = [];
+    global.fetch = async (url, options = {}) => {
+      capturedCalls.push({ url, options });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    let waitedPromise = null;
+    worker.scheduled(
+      { cron: '0 12 */3 * *' },
+      { SUPABASE_URL: 'https://mock.supabase.co/', SUPABASE_ANON_KEY: 'mock-anon-key' },
+      { waitUntil: (promise) => { waitedPromise = promise; } }
+    );
+    assert(Boolean(waitedPromise), 'scheduled() registra promise via ctx.waitUntil');
+    await waitedPromise;
+
+    const hbCall = capturedCalls[0];
+    assert(
+      hbCall?.url === 'https://mock.supabase.co/rest/v1/rpc/heartbeat' &&
+        !hbCall?.url.includes('/rest/v1/links'),
+      'scheduled() chama POST /rest/v1/rpc/heartbeat sem consultar /rest/v1/links'
+    );
+    assert(
+      hbCall?.options?.method === 'POST' &&
+        hbCall?.options?.body === '{}' &&
+        hbCall?.options?.headers?.apikey === 'mock-anon-key' &&
+        hbCall?.options?.headers?.Authorization === 'Bearer mock-anon-key' &&
+        hbCall?.options?.headers?.['Content-Type'] === 'application/json',
+      'scheduled() envia método POST, body {} e headers corretos'
+    );
+
+    // ============ TESTES DE RATE LIMITING NO WORKER ============
+    describe('Worker Rate Limiting', () => {});
+    const mockEnv = {
+      CLOUDINARY_CLOUD_NAME: 'demo-cloud',
+      CLOUDINARY_API_KEY: '123456',
+      CLOUDINARY_API_SECRET: 'mock-secret'
+    };
+
+    let lastStatus = 0;
+    for (let i = 0; i < 15; i++) {
+      const res = await worker.fetch(
+        new Request('https://upae.com.br/.netlify/functions/generate-signature', {
+          method: 'GET',
+          headers: { 'CF-Connecting-IP': '198.51.100.10' }
+        }),
+        mockEnv
+      );
+      lastStatus = res.status;
+    }
+    assert(lastStatus === 200, 'Permite até 15 requisições por minuto em generate-signature');
+
+    const blockedRes = await worker.fetch(
+      new Request('https://upae.com.br/.netlify/functions/generate-signature', {
+        method: 'GET',
+        headers: { 'CF-Connecting-IP': '198.51.100.10' }
+      }),
+      mockEnv
+    );
+    assert(
+      blockedRes.status === 429 && Number(blockedRes.headers.get('Retry-After')) >= 1,
+      'Bloqueia com 429 e Retry-After ao exceder limite por IP em rota de upload'
+    );
+
+    const otherIpRes = await worker.fetch(
+      new Request('https://upae.com.br/.netlify/functions/generate-signature', {
+        method: 'GET',
+        headers: { 'CF-Connecting-IP': '198.51.100.11' }
+      }),
+      mockEnv
+    );
+    assert(otherIpRes.status === 200, 'Outro IP continua operando normalmente (200)');
+
+    // ============ TESTES DE SANITIZAÇÃO DE FILENAME ============
+    describe('Sanitização de Nome de Arquivo', () => {});
+    const FileValidator = require('./js/validation');
+
+    assert(
+      FileValidator.sanitizeFilename('Captura de tela (1).png') === 'Captura-de-tela-1.png',
+      'Sanitiza espaços e parênteses preservando extensão'
+    );
+    assert(
+      FileValidator.sanitizeFilename('Relatório Farmácia #02.pdf') === 'Relatorio-Farmacia-02.pdf',
+      'Remove acentos e # preservando extensão'
+    );
+    assert(
+      FileValidator.sanitizeFilename('../../evil.png') === 'evil.png',
+      'Remove path traversal (../../evil.png -> evil.png)'
+    );
+    assert(
+      FileValidator.sanitizeFilename('###.png') === '' &&
+        FileValidator.sanitizeFilename('...') === '',
+      'Retorna vazio para nomes sem caracteres válidos após sanitização'
+    );
+
+    const validatedFile = FileValidator.validate({
+      name: 'Relatório Farmácia #02.pdf',
+      type: 'application/pdf',
+      size: 1024
+    });
+    assert(
+      validatedFile.isValid && validatedFile.sanitizedName === 'Relatorio-Farmacia-02.pdf',
+      'validateFile aceita arquivo com nome comum e retorna sanitizedName'
+    );
+
+    const invalidNameFile = FileValidator.validate({
+      name: '###.png',
+      type: 'image/png',
+      size: 1024
+    });
+    assert(
+      !invalidNameFile.isValid,
+      'validateFile rejeita arquivo cujo nome fica vazio após sanitização'
+    );
   } finally {
     global.fetch = originalFetch;
   }
